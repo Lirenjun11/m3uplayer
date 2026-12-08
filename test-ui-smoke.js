@@ -171,6 +171,25 @@ app.whenReady().then(async () => {
   check('本地文件载入 2 个频道', /"n":2/.test(localState), localState);
   check('本地文件名进顶栏', /本地 · local-utf8\.m3u/.test(localState), localState);
 
+  // ---- 批量线路检测（stub 网络，只验证编排与标记） ----
+  await js(`
+    window.probeUrl = (url) => Promise.resolve({ ok: url.indexOf('dead') < 0 });
+    applyChannels([
+      { name:'可用频道A', attributes:{'group-title':'测试'}, lines:[{url:'http://ok/1.m3u8',group:'测试',attrs:{}}] },
+      { name:'死链频道B', attributes:{'group-title':'测试'}, lines:[{url:'http://dead/1.m3u8',group:'测试',attrs:{}}] }
+    ]);
+  `);
+  await js(`startProbe()`);
+  await new Promise(r => setTimeout(r, 300));
+  check('检测标记死链线路', (await js(`failedLines.has('1:0') && !failedLines.has('0:0')`)) === true);
+  check('检测后失效统计=1', (await js(`document.getElementById('stat-failed').textContent`)) === '1');
+  await js(`document.getElementById('only-alive-btn').click()`);
+  await new Promise(r => setTimeout(r, 250));
+  check('只看可用过滤到 1 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 1);
+  await js(`document.getElementById('only-alive-btn').click()`);
+  await new Promise(r => setTimeout(r, 250));
+  check('关闭只看可用恢复 2 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 2);
+
   check('无控制台错误', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   console.log('\n===== SMOKE RESULT =====');

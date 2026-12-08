@@ -153,6 +153,9 @@ window.readTextFile = async (filePath) => {
 
 window.pickM3UFiles = () => ipcRenderer.invoke('dialog:open-m3u');
 
+// 线路连通性探测（主进程发起，与播放同网络栈）
+window.probeUrl = (url, timeout) => ipcRenderer.invoke('probe:url', url, timeout);
+
 // Electron 32+ 起 File.path 被移除，拖拽取路径要走 webUtils
 window.getPathForFile = (file) => {
   try {

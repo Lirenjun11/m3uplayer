@@ -8,6 +8,9 @@ let channels = [];          // 去重后的频道: [{name, attributes, lines: [{
 let filteredChannels = [];  // 当前过滤后的频道
 let currentCategory = '全部';
 let currentView = 'all';    // all | fav | recent
+let onlyAlive = false;      // 只看检测可用的频道
+let probing = false;        // 批量检测进行中
+let probeCancelled = false;
 let favorites = [];         // 收藏的频道名
 let recent = [];            // 最近播放的频道名（最新在前）
 let channelByName = new Map();
@@ -450,6 +453,12 @@ function filterChannels() {
   if (kw) {
     list = list.filter(ch => ch.name.toLowerCase().includes(kw));
   }
+  if (onlyAlive) {
+    list = list.filter(ch => {
+      const idx = channelIndexMap.get(ch);
+      return idx === undefined ? true : !channelAllFailed(idx);
+    });
+  }
   return list;
 }
 
@@ -668,6 +677,94 @@ function updateLinePills() {
     pill.classList.toggle('active', i === currentLineIdx);
     pill.classList.toggle('failed', isLineFailed(currentChannelIdx, i));
   });
+}
+
+// ============ 批量线路检测 ============
+const PROBE_CONCURRENCY = 32;
+const PROBE_TIMEOUT = 4500;
+
+async function startProbe() {
+  const btn = document.getElementById('probe-btn');
+  const statusEl = document.getElementById('status-probe');
+
+  if (probing) {           // 检测中再点一次 = 停止
+    probeCancelled = true;
+    statusEl.textContent = '正在停止…';
+    return;
+  }
+  if (typeof window.probeUrl !== 'function') {
+    showToast('当前环境不支持线路检测');
+    return;
+  }
+
+  // 只检测当前列表（受分组/收藏/搜索影响）：用户关心的是“我看到的这些能不能播”
+  const targets = [];
+  filteredChannels.forEach(ch => {
+    const ci = channelIndexMap.get(ch);
+    if (ci === undefined) return;
+    ch.lines.forEach((line, li) => targets.push({ ci, li, url: line.url }));
+  });
+  if (!targets.length) {
+    showToast('当前列表没有可检测的线路');
+    return;
+  }
+
+  probing = true;
+  probeCancelled = false;
+  btn.classList.add('running');
+  btn.title = '检测中，点击停止';
+
+  const total = targets.length;
+  let cursor = 0, done = 0, alive = 0;
+
+  const paint = () => {
+    statusEl.textContent = `检测中 ${done}/${total} · 可用 ${alive}`;
+  };
+  paint();
+
+  const worker = async () => {
+    while (!probeCancelled) {
+      const i = cursor++;
+      if (i >= total) return;
+      const t = targets[i];
+      let r = null;
+      try { r = await window.probeUrl(t.url, PROBE_TIMEOUT); } catch (e) { r = { ok: false }; }
+      const key = channelFailedKey(t.ci, t.li);
+      if (r && r.ok) {
+        alive++;
+        failedLines.delete(key);
+      } else {
+        failedLines.add(key);
+      }
+      done++;
+      if (done % 6 === 0 || done === total) paint();
+    }
+  };
+
+  const lanes = Math.min(PROBE_CONCURRENCY, total);
+  await Promise.all(Array.from({ length: lanes }, worker));
+
+  probing = false;
+  btn.classList.remove('running');
+  btn.title = '检测线路可用性';
+
+  updateStats();
+  if (onlyAlive) filterAndRender();
+  else refreshVisibleItems();
+  updateLinePills();
+
+  const dead = total - alive;
+  statusEl.textContent = probeCancelled
+    ? `已停止 · 可用 ${alive} / 已测 ${done}`
+    : `检测完成 · 可用 ${alive} / 失效 ${dead}`;
+  setTimeout(() => { if (!probing) statusEl.textContent = ''; }, 15000);
+
+  showToast(probeCancelled
+    ? `已停止：可用 ${alive} / 已测 ${done}`
+    : `检测完成：可用 ${alive}，失效 ${dead}`);
+  if (!probeCancelled && dead > 0 && !onlyAlive) {
+    setTimeout(() => showToast('可点列表上方「只看可用」隐藏失效频道'), 2600);
+  }
 }
 
 // ============ 播放 ============
@@ -1562,6 +1659,15 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('refresh-btn').addEventListener('click', () => {
     failedLines.clear();
     loadM3U({ force: true });
+  });
+  document.getElementById('probe-btn').addEventListener('click', startProbe);
+  document.getElementById('only-alive-btn').addEventListener('click', () => {
+    onlyAlive = !onlyAlive;
+    document.getElementById('only-alive-btn').classList.toggle('on', onlyAlive);
+    if (onlyAlive && failedLines.size === 0) {
+      showToast('还没有检测结果，先点顶栏的检测按钮');
+    }
+    filterAndRender();
   });
   document.getElementById('settings-close').addEventListener('click', () => {
     document.getElementById('settings-modal').classList.remove('open');

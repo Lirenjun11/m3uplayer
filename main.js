@@ -1,5 +1,13 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, net } = require('electron');
 const path = require('path');
+
+// 自动化测试用：M3U_HEADLESS=1 时不开窗口、不启用 GPU
+const HEADLESS = process.env.M3U_HEADLESS === '1';
+if (HEADLESS) {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('disable-gpu');
+  app.commandLine.appendSwitch('no-sandbox');
+}
 
 let mainWindow;
 
@@ -9,6 +17,7 @@ function createWindow() {
     height: 700,
     minWidth: 640,
     minHeight: 480,
+    show: !HEADLESS,
     // frame: false, // 隐藏标题栏 - 恢复默认
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -85,6 +94,53 @@ ipcMain.handle('dialog:open-m3u', async () => {
   if (res.canceled) return [];
   return res.filePaths || [];
 });
+
+// ============ 线路连通性探测 ============
+// 用 Electron 的 net 模块（与播放器同一套网络栈），结果更接近真实可播性。
+// 只取前 2KB 就断开，避免为了一条探测把整个视频拖下来。
+const PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function probeUrl(url, timeout) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let req = null;
+    let timer = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { if (req) req.abort(); } catch (e) {}
+      resolve(result);
+    };
+
+    try {
+      req = net.request({ method: 'GET', url, redirect: 'follow' });
+    } catch (e) {
+      return finish({ ok: false, reason: 'bad-url' });
+    }
+
+    timer = setTimeout(() => finish({ ok: false, reason: 'timeout' }), timeout);
+
+    try {
+      req.setHeader('Range', 'bytes=0-2047');
+      req.setHeader('User-Agent', PROBE_UA);
+    } catch (e) {}
+
+    req.on('response', (res) => {
+      const status = res.statusCode || 0;
+      const ok = status >= 200 && status < 400;
+      res.on('data', () => finish({ ok, status }));
+      res.on('end', () => finish({ ok, status }));
+      res.on('error', () => finish({ ok: false, status, reason: 'stream' }));
+    });
+    req.on('error', (err) => finish({ ok: false, reason: (err && err.message) || 'error' }));
+
+    req.end();
+  });
+}
+
+ipcMain.handle('probe:url', async (_e, url, timeout) => probeUrl(url, timeout || 4500));
 
 // ============ 自动更新（GitHub Releases） ============
 const { autoUpdater } = require('electron-updater');
