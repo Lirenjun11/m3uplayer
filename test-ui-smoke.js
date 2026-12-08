@@ -148,6 +148,23 @@ app.whenReady().then(async () => {
   const gbkText = await js(`window.readTextFile(${JSON.stringify(gbkFile)})`);
   check('GBK 编码解码', gbkText === '中文', String(gbkText));
 
+  // 真实场景：整份 UTF-8 列表里混进几个坏字节，不能因此整篇按 GBK 解成乱码
+  const mixedFile = path.join(dir, 'mixed.m3u');
+  fs.writeFileSync(mixedFile, Buffer.concat([
+    Buffer.from('#EXTM3U\n#EXTINF:-1 group-title="央视",CCTV-1 综合\nhttp://a/1.m3u8\n', 'utf8'),
+    Buffer.from([0xB4, 0xE0]),
+    Buffer.from('\n#EXTINF:-1,湖南卫视\nhttp://a/2.m3u8\n', 'utf8')
+  ]));
+  const mixedText = await js(`window.readTextFile(${JSON.stringify(mixedFile)})`);
+  check('UTF-8 混坏字节不乱码',
+    mixedText.includes('CCTV-1 综合') && mixedText.includes('湖南卫视'),
+    mixedText.replace(/\n/g, '|').slice(0, 70));
+
+  check('粘连行 URL 被截断',
+    (await js(`sanitizeUrl('http://a/b.mp4做你的雪莲.艾歌,https://c/d.mkv')`)) === 'http://a/b.mp4');
+  check('合法中文路径不误伤',
+    (await js(`sanitizeUrl('https://tv.youdu.fan:666/mtv/一条路.MP4')`)) === 'https://tv.youdu.fan:666/mtv/一条路.MP4');
+
   await js(`(async () => { m3uUrl = ${JSON.stringify(utf8File)}; await loadM3U({ force: true }); })()`);
   await new Promise(r => setTimeout(r, 500));
   const localState = await js(`JSON.stringify({ n: channels.length, names: channels.map(c => c.name), pill: document.getElementById('source-pill-text').textContent })`);

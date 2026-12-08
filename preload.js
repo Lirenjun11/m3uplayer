@@ -87,15 +87,59 @@ function normalizeFsPath(p) {
   return s;
 }
 
-// 本地 m3u 常见 UTF-8 / GBK 两种编码：先按 UTF-8 解，出现替换符再退回 GBK
+// 统计字节流被合法 UTF-8 序列覆盖的比例。
+// 用它来判定编码：真实 GBK 文本的汉字字节绝大多数不是合法 UTF-8 序列，
+// 覆盖率会明显偏低；而“UTF-8 里夹几个坏字节”的覆盖率仍接近 1。
+function utf8Coverage(buf) {
+  let i = 0, valid = 0, invalid = 0;
+  while (i < buf.length) {
+    const b = buf[i];
+    let len = 0;
+    if (b < 0x80) len = 1;
+    else if (b >= 0xC2 && b <= 0xDF) len = 2;
+    else if (b >= 0xE0 && b <= 0xEF) len = 3;
+    else if (b >= 0xF0 && b <= 0xF4) len = 4;
+
+    if (!len || i + len > buf.length) { invalid++; i++; continue; }
+
+    let ok = true;
+    for (let k = 1; k < len; k++) {
+      if ((buf[i + k] & 0xC0) !== 0x80) { ok = false; break; }
+    }
+    if (ok) { valid += len; i += len; } else { invalid++; i++; }
+  }
+  const total = valid + invalid;
+  return total ? valid / total : 1;
+}
+
+function countReplacement(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 0xFFFD) n++;
+  return n;
+}
+
+// 本地 m3u 编码混杂：UTF-8 / GBK / 带 BOM 都可能出现
 function decodePlaylistBuffer(buf) {
+  if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+    try { return new TextDecoder('utf-16le').decode(buf); } catch (e) {}
+  }
+  if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+    try { return new TextDecoder('utf-16be').decode(buf); } catch (e) {}
+  }
   if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
     return buf.slice(3).toString('utf8');
   }
+
   const utf8 = buf.toString('utf8');
-  if (utf8.indexOf('\uFFFD') === -1) return utf8;
+
+  // 绝大多数字节是合法 UTF-8：整篇按 UTF-8 处理，个别坏字节留作替换符，
+  // 绝不能因为几个坏字节就把整份文件转成 GBK（那会把中文全变成乱码）
+  if (utf8Coverage(buf) >= 0.95) return utf8;
+
   try {
-    return new TextDecoder('gbk', { fatal: false }).decode(buf);
+    const gbk = new TextDecoder('gbk', { fatal: false }).decode(buf);
+    // 谁解出来的坏字符少就用谁
+    return countReplacement(gbk) <= countReplacement(utf8) ? gbk : utf8;
   } catch (e) {
     return utf8;
   }

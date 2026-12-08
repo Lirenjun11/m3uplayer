@@ -159,6 +159,20 @@ function initializeConfig() {
 }
 
 // ============ M3U 解析 ============
+// 分享列表里偶有 URL 行粘连下一行内容（"...xxx.mp4频道名,http://..."），
+// 直接当地址请求必然失败，这里截断到第一个合法 URL
+function sanitizeUrl(raw) {
+  let s = String(raw).replace(/[\u200b-\u200f\ufeff]/g, '').trim();
+  // 扩展名后紧跟非 ASCII 字符 → 视为粘连的频道名，截掉
+  s = s.replace(/^(.*?\.(?:mp4|m3u8|mkv|flv|ts|mov|avi))(?=[^\x00-\x7f])[\s\S]*$/i, '$1');
+  // 同一行里出现第二个协议头 → 只保留前半段
+  const merged = s.match(/^(.*?),\s*(?=[a-z][a-z0-9+.-]*:\/\/)/i);
+  if (merged) s = merged[1];
+  s = s.trim();
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return '';
+  return s;
+}
+
 function parseM3U(content) {
   const lines = content.split('\n');
   const tracks = [];
@@ -183,7 +197,9 @@ function parseM3U(content) {
         currentTrack.name = nameMatch[1].trim();
       }
     } else if (line && !line.startsWith('#') && currentTrack) {
-      currentTrack.url = line;
+      const url = sanitizeUrl(line);
+      if (!url) { currentTrack = null; continue; }
+      currentTrack.url = url;
       tracks.push(currentTrack);
       currentTrack = null;
     }
