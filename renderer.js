@@ -904,6 +904,30 @@ function playLine(chIdx, lineIdx) {
 // HLS 解析失败时回退原生播放（每条线路只试一次）
 const nativeFallbackTried = new Set();
 
+// 无扩展名地址可能不是 HLS：解析失败时按真实 Content-Type 选播放器。
+// 例如斗鱼代理 https://xxx/douyu/123 返回的是 video/x-flv，交给 hls.js 必然失败。
+async function playByContentType(video, url, chIdx, lineIdx, gen) {
+  let type = '';
+  let head = '';
+  try {
+    if (typeof window.probeUrl === 'function') {
+      const r = await window.probeUrl(url, 4000);
+      if (r) {
+        type = String(r.type || '').toLowerCase();
+        head = String(r.head || '');
+      }
+    }
+  } catch (e) {}
+  if (gen !== playGen) return;
+
+  if (type.includes('flv') || head.startsWith('FLV')) {
+    console.log('检测到 FLV 流，改用 flv.js:', url);
+    playFLV(video, url, chIdx, lineIdx, gen);
+    return;
+  }
+  playNative(video, url, chIdx, lineIdx, gen);
+}
+
 function playHLS(video, url, chIdx, lineIdx, gen) {
   if (typeof Hls !== 'undefined' && Hls.isSupported()) {
     hls = new Hls({
@@ -930,6 +954,7 @@ function playHLS(video, url, chIdx, lineIdx, gen) {
     let playTimeout = null;
     let hasError = false;
     let bufferStalledCount = 0;
+    let recoverCount = 0;
 
     playTimeout = setTimeout(() => {
       if (gen !== playGen) return;
@@ -960,52 +985,72 @@ function playHLS(video, url, chIdx, lineIdx, gen) {
       }, 100);
     });
 
+    current.on(Hls.Events.FRAG_LOADED, function() {
+      recoverCount = 0;   // 有分片进来就重置自愈次数，长时间播放不会被误判
+    });
+
     current.on(Hls.Events.ERROR, function(event, data) {
       if (gen !== playGen || hasError) return;
-      if (data.fatal) {
-        hasError = true;
-        if (playTimeout) clearTimeout(playTimeout);
 
-        switch(data.type) {
-          case Hls.ErrorTypes.NETWORK_ERROR:
-            if (data.details === 'manifestLoadError') {
-              onLineFailed(chIdx, lineIdx, gen);
-            } else {
-              hasError = false;
-              current.startLoad();
-            }
-            break;
-          case Hls.ErrorTypes.MEDIA_ERROR:
-            hasError = false;
-            current.recoverMediaError();
-            break;
-          default: {
-            // manifest 解析失败/为空：URL 可能是伪装成无扩展名的直链视频，回退原生播放
-            const fbKey = chIdx + ':' + lineIdx;
-            if ((data.details === 'manifestParsingError' || data.details === 'manifestEmptyError') && !nativeFallbackTried.has(fbKey)) {
-              nativeFallbackTried.add(fbKey);
-              hasError = false;
-              if (playTimeout) clearTimeout(playTimeout);
-              try { current.destroy(); } catch (e) {}
-              if (hls === current) hls = null;
-              console.log('HLS解析失败，回退原生播放:', url);
-              playNative(video, url, chIdx, lineIdx, gen);
-              return;
-            }
-            try { current.destroy(); } catch (e) {}
-            if (hls === current) hls = null;
-            onLineFailed(chIdx, lineIdx, gen);
-            break;
-          }
-        }
-      } else {
+      if (!data.fatal) {
         if (data.details === 'bufferStalledError') {
           bufferStalledCount++;
           if (bufferStalledCount >= 3 && !manifestLoaded) {
             console.warn('缓冲区多次不足，可能线路无法播放');
           }
         }
+        return;
       }
+
+      const details = data.details || '';
+      const fbKey = chIdx + ':' + lineIdx;
+
+      const giveUp = () => {
+        hasError = true;
+        if (playTimeout) clearTimeout(playTimeout);
+        try { current.destroy(); } catch (e) {}
+        if (hls === current) hls = null;
+        onLineFailed(chIdx, lineIdx, gen);
+      };
+
+      const fallbackByType = () => {
+        nativeFallbackTried.add(fbKey);
+        hasError = true;
+        if (playTimeout) clearTimeout(playTimeout);
+        try { current.destroy(); } catch (e) {}
+        if (hls === current) hls = null;
+        console.log('HLS 无法使用，按内容类型回退:', url);
+        playByContentType(video, url, chIdx, lineIdx, gen);
+      };
+
+      // 清单解析失败/为空：多半根本不是 m3u8（可能是 FLV 或直链 mp4）
+      // 注意 data.type 这里仍是 networkError，必须按 details 判断
+      if ((details === 'manifestParsingError' || details === 'manifestEmptyError') && !nativeFallbackTried.has(fbKey)) {
+        fallbackByType();
+        return;
+      }
+
+      if (details === 'manifestLoadError') {
+        if (data.response && data.response.code === 200 && !nativeFallbackTried.has(fbKey)) {
+          fallbackByType();
+          return;
+        }
+        giveUp();
+        return;
+      }
+
+      // 中途偶发错误允许有限次自愈，超过就换线路，避免无限重试转圈
+      if (recoverCount < 3) {
+        recoverCount++;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          try { current.recoverMediaError(); } catch (e) { giveUp(); }
+        } else {
+          try { current.startLoad(); } catch (e) { giveUp(); }
+        }
+        return;
+      }
+
+      giveUp();
     });
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
     video.src = url;
@@ -1027,6 +1072,8 @@ function playHLS(video, url, chIdx, lineIdx, gen) {
 }
 
 function playFLV(video, url, chIdx, lineIdx, gen) {
+  const fmtChip = document.getElementById('stat-format');
+  if (fmtChip) fmtChip.textContent = 'FLV';
   if (typeof flvjs !== 'undefined' && flvjs.isSupported()) {
     try {
       const player = flvjs.createPlayer({
@@ -1065,6 +1112,7 @@ function playFLV(video, url, chIdx, lineIdx, gen) {
     }
   } else {
     showToast('您的浏览器不支持FLV播放');
+    onLineFailed(chIdx, lineIdx, gen);
   }
 }
 
