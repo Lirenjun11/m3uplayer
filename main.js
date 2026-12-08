@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 
 let mainWindow;
@@ -70,6 +70,20 @@ ipcMain.on('maximize-window', () => {
 
 ipcMain.on('close-window', () => {
   mainWindow.close();
+});
+
+// ============ 本地 M3U 文件选择 ============
+ipcMain.handle('dialog:open-m3u', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: '选择 M3U 播放列表',
+    properties: ['openFile', 'multiSelections'],
+    filters: [
+      { name: 'M3U 播放列表', extensions: ['m3u', 'm3u8', 'txt'] },
+      { name: '所有文件', extensions: ['*'] }
+    ]
+  });
+  if (res.canceled) return [];
+  return res.filePaths || [];
 });
 
 // ============ 自动更新（GitHub Releases） ============

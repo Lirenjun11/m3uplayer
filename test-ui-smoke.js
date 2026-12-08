@@ -1,0 +1,167 @@
+// 临时冒烟测试：注入假频道数据，验证侧栏视图/分组下拉/收藏/台标回退
+const { app, BrowserWindow, ipcMain } = require('electron');
+const path = require('path');
+const fs = require('fs');
+
+const CFG = path.join(app.getPath('temp'), 'm3uplayer-smoke-config.json');
+try { fs.unlinkSync(CFG); } catch (e) {}
+
+const results = [];
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('disable-gpu');
+app.commandLine.appendSwitch('no-sandbox');
+
+setTimeout(() => {
+  console.log('===== TIMEOUT =====');
+  results.forEach(r => console.log(r));
+  app.exit(2);
+}, 30000);
+function check(name, ok, extra) {
+  results.push(`${ok ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`);
+}
+
+app.whenReady().then(async () => {
+  ipcMain.on('config:path', (e) => {
+    e.returnValue = path.join(app.getPath('temp'), 'm3uplayer-smoke-config.json');
+  });
+  ipcMain.handle('update:get-app-version', () => app.getVersion());
+
+  const win = new BrowserWindow({
+    width: 1100, height: 700, show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      nodeIntegration: true,
+      contextIsolation: false
+    }
+  });
+
+  const errors = [];
+  win.webContents.on('console-message', (...args) => {
+    const e = args[0];
+    if (e && typeof e === 'object' && 'message' in e) {
+      if (e.level >= 2) errors.push(e.message);
+    } else if (args[1] >= 2) {
+      errors.push(args[2]);
+    }
+  });
+  win.webContents.on('preload-error', (e, p, err) => errors.push('preload: ' + err.message));
+
+  await win.loadFile('index.html');
+  await new Promise(r => setTimeout(r, 800));
+  console.log('>>> page loaded');
+
+  const js = (code) => win.webContents.executeJavaScript(code).catch(e => {
+    console.log('[eval-err]', e.message);
+    return null;
+  });
+
+  // 注入假数据并让在途请求失效
+  await js(`
+    m3uFetchSeq = 99999;
+    applyChannels([
+      { name:'CCTV-5 体育', attributes:{'tvg-logo':'http://127.0.0.1:9/none.png','group-title':'央视'}, lines:[
+        { url:'http://a/1.m3u8', group:'央视', attrs:{} },
+        { url:'http://b/2.m3u8', group:'央视', attrs:{} } ] },
+      { name:'湖南卫视', attributes:{'group-title':'卫视'}, lines:[
+        { url:'http://c/3.flv', group:'卫视', attrs:{} } ] },
+      { name:'凤凰中文', attributes:{'group-title':'卫视'}, lines:[
+        { url:'http://d/4.m3u8', group:'卫视', attrs:{} } ] }
+    ]);
+  `);
+  await new Promise(r => setTimeout(r, 600));
+
+  check('列表渲染 3 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 3);
+  check('分组菜单含 全部+2 组', (await js(`document.querySelectorAll('.gm-item').length`)) === 3);
+  check('全部计数=3', (await js(`document.getElementById('tab-count-all').textContent`)) === '3');
+  check('每条都有收藏按钮', (await js(`document.querySelectorAll('.ch-star').length`)) === 3);
+
+  // 台标失败回退
+  const logo = await js(`(() => {
+    const box = document.querySelector('.ch-logo');
+    return JSON.stringify({ text: box.textContent.trim(), bg: box.style.background, hasImg: !!box.querySelector('img') });
+  })()`);
+  check('台标失败回退为首字', /C5/.test(logo) && !/"hasImg":true/.test(logo), logo);
+
+  // 收藏
+  await js(`document.querySelector('.ch-star').click()`);
+  await new Promise(r => setTimeout(r, 200));
+  check('收藏后计数=1', (await js(`document.getElementById('tab-count-fav').textContent`)) === '1');
+  check('收藏已落盘', (await js(`JSON.stringify((loadConfig().favorites||[]))`)).indexOf('CCTV-5 体育') > -1);
+
+  // 切到收藏视图
+  await js(`document.querySelector('[data-view="fav"]').click()`);
+  await new Promise(r => setTimeout(r, 200));
+  check('收藏视图只显示 1 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 1);
+  check('收藏视图隐藏分组下拉', (await js(`document.getElementById('group-wrap').style.display`)) === 'none');
+
+  // 切回全部 + 选分组
+  await js(`document.querySelector('[data-view="all"]').click()`);
+  await new Promise(r => setTimeout(r, 100));
+  await js(`document.getElementById('group-select').click()`);
+  check('分组菜单可展开', (await js(`document.getElementById('group-menu').classList.contains('open')`)) === true);
+  await js(`[...document.querySelectorAll('.gm-item')].find(el => el.dataset.cat === '卫视').click()`);
+  await new Promise(r => setTimeout(r, 200));
+  check('按分组过滤=2 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 2);
+  check('分组标签已更新', (await js(`document.getElementById('group-label').textContent`)) === '卫视');
+
+  // 搜索防抖
+  await js(`(() => { const i = document.getElementById('search-input'); i.value='湖南'; i.dispatchEvent(new Event('input')); })()`);
+  await new Promise(r => setTimeout(r, 400));
+  check('搜索过滤=1 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 1);
+
+  // 虚拟滚动 + 尺寸变化
+  await js(`(() => { const i = document.getElementById('search-input'); i.value=''; i.dispatchEvent(new Event('input')); })()`);
+  await new Promise(r => setTimeout(r, 300));
+  check('清空搜索恢复 2 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 2);
+
+  // 播放代次：模拟旧回调不应改变状态
+  const gen = await js(`(() => {
+    playChannel(channels[0], 0);
+    const g = playGen;
+    const before = currentChannelIdx;
+    playChannel(channels[2], 2);
+    onLineFailed(0, 0, g);
+    return JSON.stringify({ staleIgnored: currentChannelIdx === 2, failedMarked: failedLines.has('0:0'), before });
+  })()`);
+  check('过期线路回调被丢弃', /"staleIgnored":true/.test(gen) && /"failedMarked":false/.test(gen), gen);
+
+  // ---- 本地 M3U 文件 ----
+  const os = require('os');
+  const dir = path.join(os.tmpdir(), 'm3uplayer-local-test');
+  fs.mkdirSync(dir, { recursive: true });
+  const utf8File = path.join(dir, 'local-utf8.m3u');
+  const gbkFile = path.join(dir, 'local-gbk.txt');
+  fs.writeFileSync(utf8File, [
+    '#EXTM3U',
+    '#EXTINF:-1 tvg-logo="http://127.0.0.1:9/x.png" group-title="央视",CCTV-1 综合',
+    'http://127.0.0.1:9/1.m3u8',
+    '#EXTINF:-1 group-title="卫视",湖南卫视',
+    'http://127.0.0.1:9/2.m3u8'
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(gbkFile, Buffer.from([0xD6, 0xD0, 0xCE, 0xC4]));
+
+  check('本地路径识别(盘符)', (await js(`isLocalSource(${JSON.stringify(utf8File)})`)) === true);
+  check('本地路径识别(file://)', (await js(`isLocalSource('file:///D:/a/b.m3u')`)) === true);
+  check('远程源不误判', (await js(`isLocalSource('https://a.com/b.m3u')`)) === false);
+  check('文件名提取', (await js(`baseName(${JSON.stringify(utf8File)})`)) === 'local-utf8.m3u');
+
+  const gbkText = await js(`window.readTextFile(${JSON.stringify(gbkFile)})`);
+  check('GBK 编码解码', gbkText === '中文', String(gbkText));
+
+  await js(`(async () => { m3uUrl = ${JSON.stringify(utf8File)}; await loadM3U({ force: true }); })()`);
+  await new Promise(r => setTimeout(r, 500));
+  const localState = await js(`JSON.stringify({ n: channels.length, names: channels.map(c => c.name), pill: document.getElementById('source-pill-text').textContent })`);
+  check('本地文件载入 2 个频道', /"n":2/.test(localState), localState);
+  check('本地文件名进顶栏', /本地 · local-utf8\.m3u/.test(localState), localState);
+
+  check('无控制台错误', errors.length === 0, errors.slice(0, 3).join(' | '));
+
+  console.log('\n===== SMOKE RESULT =====');
+  results.forEach(r => console.log(r));
+  const failed = results.filter(r => r.startsWith('FAIL')).length;
+  console.log(`===== ${results.length - failed}/${results.length} passed =====`);
+  app.quit();
+}).catch(err => {
+  console.log('===== FATAL =====', err && err.stack || err);
+  app.exit(1);
+});

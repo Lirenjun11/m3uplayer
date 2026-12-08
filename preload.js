@@ -1,4 +1,4 @@
-const { ipcRenderer } = require('electron');
+const { ipcRenderer, webUtils } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -68,6 +68,56 @@ window.loadConfig = loadConfig;
 window.addUrl = addUrl;
 window.removeUrl = removeUrl;
 window.setCurrentUrl = setCurrentUrl;
+// 通用配置合并写入（收藏、最近播放、音量等）
+window.updateConfig = (patch) => {
+  const config = loadConfig();
+  if (patch && typeof patch === 'object') Object.assign(config, patch);
+  saveConfig(config);
+  return config;
+};
+
+// ============ 本地 M3U 文件 ============
+function normalizeFsPath(p) {
+  let s = String(p || '').trim();
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\//i, '');
+    try { s = decodeURIComponent(s); } catch (e) {}
+    if (/^\/[a-zA-Z]:/.test(s)) s = s.slice(1); // file:///D:/x → D:/x
+  }
+  return s;
+}
+
+// 本地 m3u 常见 UTF-8 / GBK 两种编码：先按 UTF-8 解，出现替换符再退回 GBK
+function decodePlaylistBuffer(buf) {
+  if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+    return buf.slice(3).toString('utf8');
+  }
+  const utf8 = buf.toString('utf8');
+  if (utf8.indexOf('\uFFFD') === -1) return utf8;
+  try {
+    return new TextDecoder('gbk', { fatal: false }).decode(buf);
+  } catch (e) {
+    return utf8;
+  }
+}
+
+window.readTextFile = async (filePath) => {
+  const p = normalizeFsPath(filePath);
+  const buf = await fs.promises.readFile(p);
+  return decodePlaylistBuffer(buf);
+};
+
+window.pickM3UFiles = () => ipcRenderer.invoke('dialog:open-m3u');
+
+// Electron 32+ 起 File.path 被移除，拖拽取路径要走 webUtils
+window.getPathForFile = (file) => {
+  try {
+    if (webUtils && typeof webUtils.getPathForFile === 'function') {
+      return webUtils.getPathForFile(file);
+    }
+  } catch (e) {}
+  return (file && file.path) || '';
+};
 
 // 自动更新 API
 window.updateAPI = {

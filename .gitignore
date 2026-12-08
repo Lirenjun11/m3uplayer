@@ -3,3 +3,9 @@ dist/
 *.log
 .DS_Store
 Thumbs.db
+
+# 本地工具与测试产物
+.workbuddy-ai/
+.workbuddy/
+.screenshots/
+.trae-html-share-packages/
