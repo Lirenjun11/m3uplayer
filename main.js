@@ -174,6 +174,11 @@ function probeUrl(url, timeout) {
 
 ipcMain.handle('probe:url', async (_e, url, timeout) => probeUrl(url, timeout || 4500));
 
+// ============ FLV 短连接拼接代理 ============
+// 把上游 2~3 秒就断的短连接拼成一条连续本地流，消除「播一下断一下」。
+const flvProxy = require('./flv-proxy');
+flvProxy.register(ipcMain);
+
 // ============ 自动更新（GitHub Releases） ============
 const { autoUpdater } = require('electron-updater');
 

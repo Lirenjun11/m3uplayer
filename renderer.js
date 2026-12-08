@@ -4,6 +4,8 @@ const channelGroup = document.getElementById('channel-group');
 
 let hls = null;
 let flvPlayer = null;
+let flvProxyToken = null;   // 当前 FLV 流拼接代理的令牌，切台时释放
+const flvProxyFallback = new Set(); // 代理回退直连记录（按线路），避免来回横跳
 let channels = [];          // 去重后的频道: [{name, attributes, lines: [{url, group, attrs}]}]
 let filteredChannels = [];  // 当前过滤后的频道
 let currentCategory = '全部';
@@ -28,6 +30,7 @@ let resolvedPlayer = new Map();
 let eofCount = 0;           // 直播流连续被源端截断次数
 let eofSince = 0;
 let cycleMaxTime = 0;       // 本轮播放实际推进到的最大时间点，用来区分"短片循环"和"根本没画面"
+let shortClipCount = 0;     // 连续(固定)短片段次数：连续 2 次判定为碎片源
 let savedVolume = 1;
 let savedMuted = false;
 
@@ -258,6 +261,10 @@ function cleanupPlayers() {
   if (flvPlayer) {
     flvPlayer.destroy();
     flvPlayer = null;
+  }
+  if (flvProxyToken && typeof window.closeFlvProxy === 'function') {
+    try { window.closeFlvProxy(flvProxyToken); } catch (e) {}
+    flvProxyToken = null;
   }
 }
 
@@ -888,18 +895,26 @@ function reconnectFLV() {
     playLine(currentChannelIdx, currentLineIdx);
     return;
   }
-  // 真正播出过画面（>0.3s）说明这是短片循环型直播，不算故障，一直循环即可。
-  // 只有每次都 0 秒就断的源才计入失败次数。
-  if (cycleMaxTime > 0.3) eofCount = 0;
-  else eofCount++;
+  // 记录本轮播了多久。大量免费 IPTV 源是「短连接直播」：每次 HTTP 只推
+  // 2~3 秒就断开，但内容是连续的直播流，重连后接着播即可，观感仍是连续的。
+  // 只有每次几乎 0 秒就断（真死链）才换线路。
+  const dur = cycleMaxTime;
   cycleMaxTime = 0;
 
-  if (eofCount >= 4) {
+  if (dur <= 0.3) {
+    eofCount++;
+    if (eofCount >= 4) {
+      eofCount = 0;
+      console.log('线路连续空流，切换下一条线路');
+      onLineFailed(currentChannelIdx, currentLineIdx, playGen);
+      return;
+    }
+  } else {
+    // 播出过画面（哪怕只有 2 秒）就算有效重连，重置空流计数
     eofCount = 0;
-    onLineFailed(currentChannelIdx, currentLineIdx, playGen);
-    return;
   }
-  showToast('直播流中断，正在重连…', 1200);
+
+  // 静默重连：不再弹「正在重连」toast，避免刷屏打扰
   try {
     flvPlayer.unload();
     flvPlayer.load();
@@ -927,7 +942,10 @@ function initStallWatchdog() {
     lastProgressAt = Date.now();
     progressSince = 0;
     // 稳定播了 5 秒以上，说明上一段只是正常结束，重置截断计数
-    if (eofSince && Date.now() - eofSince > 5000) eofCount = 0;
+    if (eofSince && Date.now() - eofSince > 5000) {
+      eofCount = 0;
+      shortClipCount = 0;
+    }
     eofSince = Date.now();
   });
 
@@ -1005,6 +1023,7 @@ function playChannel(ch, chIdx, lineIdx = null) {
   resetStallState();
   if (chIdx !== currentChannelIdx || lineIdx !== currentLineIdx) {
     eofCount = 0;
+    shortClipCount = 0;
     eofSince = 0;
     cycleMaxTime = 0;
   }
@@ -1054,31 +1073,50 @@ function playLine(chIdx, lineIdx) {
 
 // HLS 解析失败时回退原生播放（每条线路只试一次）
 const nativeFallbackTried = new Set();
+// 用重定向后的最终地址重试 HLS 只做一次，避免 hls 失败→探测→又是 m3u8→再 hls 的死循环
+const hlsFinalRetryTried = new Set();
 
 // 无扩展名地址可能不是 HLS：解析失败时按真实 Content-Type 选播放器。
 // 例如斗鱼代理 https://xxx/douyu/123 返回的是 video/x-flv，交给 hls.js 必然失败。
 async function playByContentType(video, url, chIdx, lineIdx, gen) {
   let type = '';
   let head = '';
+  let finalUrl = url;
   try {
     if (typeof window.probeUrl === 'function') {
       const r = await window.probeUrl(url, 4000);
       if (r) {
         type = String(r.type || '').toLowerCase();
         head = String(r.head || '');
+        // 关键：很多代理源会 302 到真正的流地址。必须用重定向后的地址播放，
+        // 否则播放器拿到的是 2 秒就断的中间跳转，表现为「播一下就重连」。
+        if (r.finalUrl) finalUrl = r.finalUrl;
       }
     }
   } catch (e) {}
   if (gen !== playGen) return;
 
+  // 最终地址是 m3u8 清单：交给 hls.js 连续播放（含 VOD 分片），不要再退回
+  // flv.js —— flv.js 播这种源只会拿到开头几秒，然后无限「播一下断一下」。
+  const fbKeyFinal = chIdx + ':' + lineIdx;
+  const isHlsFinal = head.startsWith('#EXTM3U') || type.includes('mpegurl') || /\.m3u8(\?|$)/.test(finalUrl);
+  if (isHlsFinal && finalUrl !== url && !hlsFinalRetryTried.has(fbKeyFinal)) {
+    console.log('重定向后是 HLS，改用最终地址连续播放:', finalUrl);
+    hlsFinalRetryTried.add(fbKeyFinal);
+    if (hls === null) nativeFallbackTried.delete(fbKeyFinal);
+    resolvedPlayer.delete(fbKeyFinal);
+    playHLS(video, finalUrl, chIdx, lineIdx, gen);
+    return;
+  }
+
   if (type.includes('flv') || head.startsWith('FLV')) {
-    console.log('检测到 FLV 流，改用 flv.js:', url);
+    console.log('检测到 FLV 流，改用 flv.js:', finalUrl);
     resolvedPlayer.set(chIdx + ':' + lineIdx, 'flv');
-    playFLV(video, url, chIdx, lineIdx, gen);
+    playFLV(video, finalUrl, chIdx, lineIdx, gen);
     return;
   }
   resolvedPlayer.set(chIdx + ':' + lineIdx, 'native');
-  playNative(video, url, chIdx, lineIdx, gen);
+  playNative(video, finalUrl, chIdx, lineIdx, gen);
 }
 
 function playHLS(video, url, chIdx, lineIdx, gen) {
@@ -1227,8 +1265,37 @@ function playHLS(video, url, chIdx, lineIdx, gen) {
   }
 }
 
+// 先尝试通过主进程代理把上游短连接拼成连续流；失败则回退直连。
+// 代理地址是本地 http://127.0.0.1 的长连接，flv.js 不会再每 2~3 秒收到 ended。
 function playFLV(video, url, chIdx, lineIdx, gen) {
   playbackKind = 'flv';
+  if (typeof window.openFlvProxy === 'function') {
+    window.openFlvProxy(url).then((proxyUrl) => {
+      if (gen !== playGen) {           // 已切台，开的代理立刻关掉
+        if (proxyUrl) {
+          const m = /\/flv\/([\w-]+)$/.exec(proxyUrl);
+          if (m && typeof window.closeFlvProxy === 'function') window.closeFlvProxy(m[1]);
+        }
+        return;
+      }
+      if (proxyUrl) {
+        const m = /\/flv\/([\w-]+)$/.exec(proxyUrl);
+        flvProxyToken = m ? m[1] : null;
+        console.log('FLV 已接入拼接代理:', url);
+        startFLV(video, proxyUrl, chIdx, lineIdx, gen, url);
+      } else {
+        startFLV(video, url, chIdx, lineIdx, gen);
+      }
+    }).catch(() => {
+      if (gen === playGen) startFLV(video, url, chIdx, lineIdx, gen);
+    });
+  } else {
+    startFLV(video, url, chIdx, lineIdx, gen);
+  }
+}
+
+// directUrl：走代理时的原始直连地址，代理流异常时回退直连
+function startFLV(video, url, chIdx, lineIdx, gen, directUrl) {
   const fmtChip = document.getElementById('stat-format');
   if (fmtChip) fmtChip.textContent = 'FLV';
   if (typeof flvjs !== 'undefined' && flvjs.isSupported()) {
@@ -1270,8 +1337,27 @@ function playFLV(video, url, chIdx, lineIdx, gen) {
         failOnce();
       });
 
+      // 代理流回退直连只做一次，避免来回横跳
+      const proxyFallbackKey = chIdx + ':' + lineIdx;
+      const fallbackToDirect = () => {
+        if (!directUrl || flvProxyFallback.has(proxyFallbackKey)) return false;
+        flvProxyFallback.add(proxyFallbackKey);
+        if (flvProxyToken && typeof window.closeFlvProxy === 'function') {
+          try { window.closeFlvProxy(flvProxyToken); } catch (e) {}
+          flvProxyToken = null;
+        }
+        console.log('代理流异常，回退直连播放:', directUrl);
+        startFLV(video, directUrl, chIdx, lineIdx, gen);
+        return true;
+      };
+
       player.on(flvjs.Events.ERROR, function(type, details) {
         if (gen !== playGen) return;
+        // 代理拼接出错（上游轮换成非 FLV 等）：回退直连，别直接判线路失效
+        if (directUrl && (details === 'FormatUnsupported' || details === 'MediaFormatError')) {
+          if (playTimeout) clearTimeout(playTimeout);
+          if (fallbackToDirect()) return;
+        }
         // 直播源正常断开（EOF）是最常见的"播一会儿就停"，按重连处理
         if ((details === 'SourceEOF' || type === 'MediaDataSourceError') && !handled) {
           if (playTimeout) clearTimeout(playTimeout);

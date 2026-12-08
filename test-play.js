@@ -57,6 +57,7 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('update:get-app-version', () => app.getVersion());
   ipcMain.handle('probe:url', async (_e, url, timeout) => probeUrl(url, timeout || 4500));
+  require('./flv-proxy').register(ipcMain);
 
   const win = new BrowserWindow({
     width: 1100, height: 700, show: false,
@@ -111,6 +112,24 @@ app.whenReady().then(async () => {
           window.__diag.fails.push(['onLineFailed', c, l, g, document.getElementById('my-video').error ?
             document.getElementById('my-video').error.code + ':' + document.getElementById('my-video').error.message : '']);
           return orig.apply(this, arguments);
+        };
+      }
+      // 捕获 flv.js 实例，记录 ERROR/LOADING_COMPLETE/MEDIA_INFO 的事件细节
+      const origCreate = window.flvjs && window.flvjs.createPlayer;
+      if (origCreate) {
+        window.flvjs.createPlayer = function(cfg) {
+          const p = origCreate.apply(this, arguments);
+          window.__diag.player = p;
+          p.on(window.flvjs.Events.ERROR, function(type, details, info) {
+            window.__diag.events.push(['FLV_ERROR', type, details, JSON.stringify(info || {}).slice(0, 120)]);
+          });
+          p.on(window.flvjs.Events.LOADING_COMPLETE, function() {
+            window.__diag.events.push(['FLV_LOADING_COMPLETE']);
+          });
+          p.on(window.flvjs.Events.MEDIA_INFO, function(info) {
+            window.__diag.events.push(['FLV_MEDIA_INFO', JSON.stringify(info || {}).slice(0, 120)]);
+          });
+          return p;
         };
       }
       return typeof window.onLineFailed;
