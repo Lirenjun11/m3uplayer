@@ -171,24 +171,47 @@ app.whenReady().then(async () => {
   check('本地文件载入 2 个频道', /"n":2/.test(localState), localState);
   check('本地文件名进顶栏', /本地 · local-utf8\.m3u/.test(localState), localState);
 
-  // ---- 批量线路检测（stub 网络，只验证编排与标记） ----
+  // ---- 批量线路检测（stub 网络，只验证编排与判定逻辑） ----
   await js(`
-    window.probeUrl = (url) => Promise.resolve({ ok: url.indexOf('dead') < 0 });
+    window.probeUrl = (url) => {
+      if (url.indexOf('dead') >= 0) return Promise.resolve({ ok: false, reason: 'reset' });
+      if (url.indexOf('missing.ts') >= 0) return Promise.resolve({ ok: false, status: 404 });
+      if (url.indexOf('seg1.ts') >= 0) return Promise.resolve({ ok: true, status: 200, type: 'video/mp2t', head: 'G@' });
+      if (url.indexOf('noseg') >= 0) return Promise.resolve({ ok: true, status: 200, type: 'application/x-mpegurl', head: '#EXTM3U\\n#EXTINF:5,\\nmissing.ts\\n', finalUrl: url });
+      if (url.indexOf('manifest') >= 0) return Promise.resolve({ ok: true, status: 200, type: 'application/x-mpegurl', head: '#EXTM3U\\n#EXTINF:5,\\nseg1.ts\\n', finalUrl: url });
+      if (url.indexOf('htmlpage') >= 0) return Promise.resolve({ ok: true, status: 200, type: 'text/html', head: '<html>' });
+      return Promise.resolve({ ok: true, status: 200, type: 'video/mp4', head: 'ftypisom' });
+    };
     applyChannels([
-      { name:'可用频道A', attributes:{'group-title':'测试'}, lines:[{url:'http://ok/1.m3u8',group:'测试',attrs:{}}] },
-      { name:'死链频道B', attributes:{'group-title':'测试'}, lines:[{url:'http://dead/1.m3u8',group:'测试',attrs:{}}] }
+      { name:'直链可播A', attributes:{'group-title':'测试'}, lines:[{url:'http://ok/1.mp4',group:'测试',attrs:{}}] },
+      { name:'死链B', attributes:{'group-title':'测试'}, lines:[{url:'http://dead/1.mp4',group:'测试',attrs:{}}] },
+      { name:'清单分片都好C', attributes:{'group-title':'测试'}, lines:[{url:'http://manifest/x.m3u8',group:'测试',attrs:{}}] },
+      { name:'清单好分片404的D', attributes:{'group-title':'测试'}, lines:[{url:'http://noseg/x.m3u8',group:'测试',attrs:{}}] },
+      { name:'返回网页的E', attributes:{'group-title':'测试'}, lines:[{url:'http://htmlpage/x',group:'测试',attrs:{}}] }
     ]);
   `);
   await js(`startProbe()`);
-  await new Promise(r => setTimeout(r, 300));
-  check('检测标记死链线路', (await js(`failedLines.has('1:0') && !failedLines.has('0:0')`)) === true);
-  check('检测后失效统计=1', (await js(`document.getElementById('stat-failed').textContent`)) === '1');
+  await new Promise(r => setTimeout(r, 400));
+
+  const probeState = await js(`JSON.stringify({
+    dead: failedLines.has('1:0'),
+    manifestOk: !failedLines.has('2:0'),
+    segDead: failedLines.has('3:0'),
+    htmlDead: failedLines.has('4:0'),
+    stat: document.getElementById('stat-failed').textContent
+  })`);
+  check('死链被标记', /"dead":true/.test(probeState), probeState);
+  check('清单+分片都通判为可用', /"manifestOk":true/.test(probeState), probeState);
+  check('清单200但分片404判为失效', /"segDead":true/.test(probeState), probeState);
+  check('返回HTML判为失效', /"htmlDead":true/.test(probeState), probeState);
+  check('失效统计=3', /"stat":"3"/.test(probeState), probeState);
+
   await js(`document.getElementById('only-alive-btn').click()`);
   await new Promise(r => setTimeout(r, 250));
-  check('只看可用过滤到 1 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 1);
+  check('只看可用过滤到 2 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 2);
   await js(`document.getElementById('only-alive-btn').click()`);
   await new Promise(r => setTimeout(r, 250));
-  check('关闭只看可用恢复 2 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 2);
+  check('关闭只看可用恢复 5 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 5);
 
   check('无控制台错误', errors.length === 0, errors.slice(0, 3).join(' | '));
 

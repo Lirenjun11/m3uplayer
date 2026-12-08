@@ -680,8 +680,89 @@ function updateLinePills() {
 }
 
 // ============ 批量线路检测 ============
-const PROBE_CONCURRENCY = 32;
-const PROBE_TIMEOUT = 4500;
+const PROBE_CONCURRENCY = 20;
+const PROBE_TIMEOUT = 5000;
+
+// 取清单里第一条非注释行（可能是子清单，也可能是首个分片）
+function firstMediaLine(manifest) {
+  const lines = String(manifest).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
+    return line;
+  }
+  return '';
+}
+
+// 分片返回 200 也可能是错误页/空包，粗看下字节特征
+function looksLikeMedia(res, url) {
+  const head = String(res.head || '');
+  const type = String(res.type || '').toLowerCase();
+  if (!head) return false;
+
+  const path = String(url).toLowerCase().split('?')[0];
+  if (path.endsWith('.ts') || type.includes('mp2t')) {
+    return head.charCodeAt(0) === 0x47;            // MPEG-TS 同步字节 'G'
+  }
+  if (/\.(m4s|mp4|m4a)$/.test(path)) {
+    return /ftyp|moof|styp|mdat/.test(head.slice(0, 64));
+  }
+  return !head.trimStart().startsWith('<');
+}
+
+// 判定一条线路此刻是否真能播（只查 HTTP 200 是不够的）：
+// 1) 可达，且不是 HTML/JSON 这类错误页；
+// 2) 是 m3u8 清单时，还要确认首个分片（或子清单）也真能取到 —— 很多源
+//    清单 200 但分片早已 404，这正是「检测可用却播不了」的主因。
+async function probeOne(url, timeout) {
+  const r1 = await window.probeUrl(url, timeout).catch(() => null);
+  if (!r1 || !r1.ok) return { ok: false, reason: (r1 && r1.reason) || 'http' };
+
+  const type = String(r1.type || '').toLowerCase();
+  const head = String(r1.head || '').trim();
+
+  if (type.includes('html') || type.includes('json') || type.includes('xml')) {
+    return { ok: false, reason: 'not-media' };
+  }
+
+  if (head.startsWith('#EXTM3U')) {
+    let manifestUrl = r1.finalUrl || url;
+    let body = head;
+    for (let depth = 0; depth < 2; depth++) {
+      const seg = firstMediaLine(body);
+      if (!seg) return { ok: false, reason: 'empty-manifest' };
+
+      let abs;
+      try { abs = new URL(seg, manifestUrl).href; } catch (e) { return { ok: false, reason: 'bad-segment' }; }
+
+      const r2 = await window.probeUrl(abs, timeout).catch(() => null);
+      if (!r2 || !r2.ok) return { ok: false, reason: 'segment' };
+
+      const t2 = String(r2.type || '').toLowerCase();
+      const h2 = String(r2.head || '').trim();
+      if (t2.includes('html')) return { ok: false, reason: 'segment-html' };
+
+      if (h2.startsWith('#EXTM3U')) {   // 主清单 → 子清单，再下一层
+        manifestUrl = abs;
+        body = h2;
+        continue;
+      }
+      if (!looksLikeMedia(r2, abs)) return { ok: false, reason: 'bad-segment' };
+      return { ok: true };
+    }
+    return { ok: false, reason: 'too-deep' };
+  }
+
+  if (head.startsWith('<')) return { ok: false, reason: 'html' };
+
+  if (type.startsWith('video/') || type.startsWith('audio/') ||
+      type.includes('octet-stream') || type.includes('mp2t') || type.includes('mp4')) {
+    return { ok: true };
+  }
+
+  // 没有可信 content-type：有内容且不像网页就当可用
+  return { ok: !!head };
+}
 
 async function startProbe() {
   const btn = document.getElementById('probe-btn');
@@ -714,6 +795,11 @@ async function startProbe() {
   btn.classList.add('running');
   btn.title = '检测中，点击停止';
 
+  if (targets.length > 300) {
+    const mins = Math.max(1, Math.ceil(targets.length * 1.5 / PROBE_CONCURRENCY / 60));
+    showToast(`开始检测 ${targets.length} 条线路，预计约 ${mins} 分钟（再次点击可停止）`, 3500);
+  }
+
   const total = targets.length;
   let cursor = 0, done = 0, alive = 0;
 
@@ -728,7 +814,7 @@ async function startProbe() {
       if (i >= total) return;
       const t = targets[i];
       let r = null;
-      try { r = await window.probeUrl(t.url, PROBE_TIMEOUT); } catch (e) { r = { ok: false }; }
+      try { r = await probeOne(t.url, PROBE_TIMEOUT); } catch (e) { r = { ok: false }; }
       const key = channelFailedKey(t.ci, t.li);
       if (r && r.ok) {
         alive++;

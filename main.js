@@ -97,14 +97,18 @@ ipcMain.handle('dialog:open-m3u', async () => {
 
 // ============ 线路连通性探测 ============
 // 用 Electron 的 net 模块（与播放器同一套网络栈），结果更接近真实可播性。
-// 只取前 2KB 就断开，避免为了一条探测把整个视频拖下来。
+// 只取前 4KB 就断开：既够看清是不是 m3u8 清单，又不会为一条探测把视频拖下来。
 const PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const PROBE_BYTES = 4096;
 
 function probeUrl(url, timeout) {
   return new Promise((resolve) => {
     let settled = false;
     let req = null;
     let timer = null;
+    let finalUrl = url;
+    const chunks = [];
+    let size = 0;
 
     const finish = (result) => {
       if (settled) return;
@@ -114,27 +118,43 @@ function probeUrl(url, timeout) {
       resolve(result);
     };
 
+    const build = (extra) => {
+      let head = '';
+      try { head = Buffer.concat(chunks).slice(0, PROBE_BYTES).toString('utf8'); } catch (e) {}
+      return Object.assign({ finalUrl, head }, extra);
+    };
+
     try {
       req = net.request({ method: 'GET', url, redirect: 'follow' });
     } catch (e) {
-      return finish({ ok: false, reason: 'bad-url' });
+      return finish({ ok: false, reason: 'bad-url', finalUrl });
     }
 
-    timer = setTimeout(() => finish({ ok: false, reason: 'timeout' }), timeout);
+    timer = setTimeout(() => finish({ ok: false, reason: 'timeout', finalUrl }), timeout);
+
+    req.on('redirect', (status, method, redirectUrl) => { finalUrl = redirectUrl; });
 
     try {
-      req.setHeader('Range', 'bytes=0-2047');
+      req.setHeader('Range', 'bytes=0-' + (PROBE_BYTES - 1));
       req.setHeader('User-Agent', PROBE_UA);
     } catch (e) {}
 
     req.on('response', (res) => {
       const status = res.statusCode || 0;
+      const type = String(res.headers['content-type'] || '');
       const ok = status >= 200 && status < 400;
-      res.on('data', () => finish({ ok, status }));
-      res.on('end', () => finish({ ok, status }));
-      res.on('error', () => finish({ ok: false, status, reason: 'stream' }));
+
+      res.on('data', (chunk) => {
+        if (size < PROBE_BYTES) {
+          chunks.push(chunk);
+          size += chunk.length;
+        }
+        if (size >= PROBE_BYTES) finish(build({ ok, status, type }));
+      });
+      res.on('end', () => finish(build({ ok, status, type })));
+      res.on('error', () => finish(build({ ok: false, status, type, reason: 'stream' })));
     });
-    req.on('error', (err) => finish({ ok: false, reason: (err && err.message) || 'error' }));
+    req.on('error', (err) => finish({ ok: false, reason: (err && err.message) || 'error', finalUrl }));
 
     req.end();
   });
