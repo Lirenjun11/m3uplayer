@@ -213,6 +213,24 @@ app.whenReady().then(async () => {
   await new Promise(r => setTimeout(r, 250));
   check('关闭只看可用恢复 5 条', (await js(`document.querySelectorAll('.ch-item').length`)) === 5);
 
+  // ---- 卡顿看门狗：轻量自愈 2 次后切线路 ----
+  const stallState = await js(`(() => {
+    const calls = [];
+    const origPlay = window.playLine;
+    const origFail = window.onLineFailed;
+    window.playLine = () => calls.push('play');
+    window.onLineFailed = () => calls.push('fail');
+    currentChannelIdx = 0; currentLineIdx = 0;
+    hls = null; flvPlayer = null;
+    stallCount = 0;
+    onStall(); onStall(); onStall();
+    window.playLine = origPlay;
+    window.onLineFailed = origFail;
+    currentChannelIdx = -1; currentLineIdx = -1; stallCount = 0;
+    return JSON.stringify(calls);
+  })()`);
+  check('卡顿自愈两次后切线路', stallState === '["play","play","fail"]', stallState);
+
   check('无控制台错误', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   console.log('\n===== SMOKE RESULT =====');

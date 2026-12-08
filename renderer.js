@@ -680,7 +680,7 @@ function updateLinePills() {
 }
 
 // ============ 批量线路检测 ============
-const PROBE_CONCURRENCY = 20;
+const PROBE_CONCURRENCY = 12;
 const PROBE_TIMEOUT = 5000;
 
 // 取清单里第一条非注释行（可能是子清单，也可能是首个分片）
@@ -853,6 +853,98 @@ async function startProbe() {
   }
 }
 
+// ============ 卡顿看门狗 ============
+// 直播源经常播着播着就没数据了，video 既不报错也不 ended，画面就那么冻住。
+// 这里盯着 currentTime 有没有推进，卡住就先轻量恢复，反复卡就换线路。
+const STALL_TIMEOUT = 8000;      // 8 秒没有进度视为卡死
+const STALL_MAX_RECOVER = 2;     // 同一线路最多自愈 2 次
+
+let stallTimer = null;
+let lastProgressAt = 0;
+let lastTime = -1;
+let stallCount = 0;
+let progressSince = 0;
+
+function resetStallState() {
+  lastProgressAt = 0;
+  lastTime = -1;
+  stallCount = 0;
+  progressSince = 0;
+}
+
+function initStallWatchdog() {
+  const video = document.getElementById('my-video');
+
+  const markProgress = () => {
+    if (video.currentTime === lastTime) return;
+    lastTime = video.currentTime;
+    lastProgressAt = Date.now();
+    if (!progressSince) progressSince = Date.now();
+    // 稳定播放 20 秒以上，把自愈次数清零
+    if (Date.now() - progressSince > 20000) stallCount = 0;
+  };
+
+  video.addEventListener('timeupdate', markProgress);
+  video.addEventListener('playing', () => {
+    lastProgressAt = Date.now();
+    progressSince = 0;
+  });
+
+  // 播放结束（比如循环短片播完）直接重连，避免停在最后一帧
+  video.addEventListener('ended', () => {
+    if (currentChannelIdx >= 0) playLine(currentChannelIdx, currentLineIdx);
+  });
+
+  if (stallTimer) clearInterval(stallTimer);
+  stallTimer = setInterval(() => {
+    if (currentChannelIdx < 0) return;
+    if (video.paused || video.ended) return;
+    if (video.readyState < 2) return;          // 还在起播缓冲，交给加载超时处理
+    if (!lastProgressAt) return;
+    if (Date.now() - lastProgressAt < STALL_TIMEOUT) return;
+    onStall();
+  }, 1000);
+}
+
+function onStall() {
+  if (currentChannelIdx < 0) return;
+  lastProgressAt = Date.now();
+  stallCount++;
+
+  const video = document.getElementById('my-video');
+
+  if (stallCount <= STALL_MAX_RECOVER) {
+    showToast(`画面卡住，正在恢复（第 ${stallCount} 次）`, 2000);
+
+    if (hls) {
+      try {
+        const edge = hls.liveSyncPosition;
+        if (edge && Math.abs(video.currentTime - edge) > 1) video.currentTime = edge;
+        else hls.startLoad();
+      } catch (e) {}
+      video.play().catch(() => {});
+      return;
+    }
+
+    if (flvPlayer) {
+      try {
+        flvPlayer.unload();
+        flvPlayer.load();
+        flvPlayer.play();
+      } catch (e) {
+        playLine(currentChannelIdx, currentLineIdx);
+      }
+      return;
+    }
+
+    playLine(currentChannelIdx, currentLineIdx);
+    return;
+  }
+
+  showToast('该线路反复卡顿，切换下一条线路', 2500);
+  onLineFailed(currentChannelIdx, currentLineIdx, playGen);
+}
+
 // ============ 播放 ============
 function playChannel(ch, chIdx, lineIdx = null) {
   if (lineIdx === null) {
@@ -862,6 +954,7 @@ function playChannel(ch, chIdx, lineIdx = null) {
   }
   // 每次起播递增代次：上一轮播放残留的超时/回调据此丢弃
   const gen = ++playGen;
+  resetStallState();
 
   currentChannelIdx = chIdx;
   currentLineIdx = lineIdx;
@@ -1081,7 +1174,11 @@ function playFLV(video, url, chIdx, lineIdx, gen) {
         url: url,
         isLive: true,
         hasAudio: true,
-        hasVideo: true
+        hasVideo: true,
+        // 直播流关掉堆缓冲：攒着缓冲反而容易出现「播一会儿就冻住」
+        enableStashBuffer: false,
+        lazyLoad: false,
+        autoCleanupSourceBuffer: true
       });
       flvPlayer = player;
       player.attachMediaElement(video);
@@ -1769,6 +1866,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   initOSD();
+  initStallWatchdog();
   initSidebar();
   initLogoFallback();
   initUpdaterUI();
