@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, net, session } = require('electron');
 const path = require('path');
 
 // 自动化测试用：M3U_HEADLESS=1 时不开窗口、不启用 GPU
@@ -22,7 +22,11 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: true,
-      contextIsolation: false
+      contextIsolation: false,
+      // 播放器只加载本地 index.html，媒体来自任意第三方源：
+      // 关掉同源/混合内容限制，否则大量 http 源和缺 CORS 头的源都放不了
+      webSecurity: false,
+      allowRunningInsecureContent: true
     }
   });
 
@@ -51,6 +55,14 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  // 大量 IPTV 源用的是自签证书或证书域名不匹配，Chromium 会直接拒连（net_error -200），
+  // 表现就是「播一秒就断」。本地播放器按信任处理。
+  try {
+    session.defaultSession.setCertificateVerifyProc((request, callback) => callback(0));
+  } catch (e) {
+    console.warn('设置证书校验回调失败:', e && e.message);
+  }
+
   createWindow();
 
   app.on('activate', function () {
