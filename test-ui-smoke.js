@@ -231,6 +231,27 @@ app.whenReady().then(async () => {
   })()`);
   check('卡顿自愈两次后切线路', stallState === '["play","play","fail"]', stallState);
 
+  // ---- 直播流截断：短片循环继续播，只有零画面的空流才判失效 ----
+  const eofState = await js(`(() => {
+    const calls = [];
+    const origFail = window.onLineFailed;
+    window.onLineFailed = () => calls.push('fail');
+    currentChannelIdx = 0; currentLineIdx = 0; playGen = 999;
+    flvPlayer = { unload(){}, load(){}, play(){ return Promise.resolve(); } };
+    playbackKind = 'flv'; eofCount = 0;
+    for (let i = 0; i < 8; i++) { cycleMaxTime = 1.2; reconnectFLV(); }
+    const shortClipFails = calls.length;
+    calls.length = 0; eofCount = 0;
+    for (let i = 0; i < 4; i++) { cycleMaxTime = 0; reconnectFLV(); }
+    const emptyFails = calls.length;
+    window.onLineFailed = origFail;
+    flvPlayer = null; playbackKind = null; cycleMaxTime = 0;
+    currentChannelIdx = -1; currentLineIdx = -1;
+    return JSON.stringify({ shortClipFails, emptyFails });
+  })()`);
+  check('短片循环型直播不判失效', /"shortClipFails":0/.test(eofState), eofState);
+  check('连续空流才判失效', /"emptyFails":1/.test(eofState), eofState);
+
   check('无控制台错误', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   console.log('\n===== SMOKE RESULT =====');

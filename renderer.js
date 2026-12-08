@@ -20,6 +20,14 @@ let failedLines = new Set(); // "频道索引:线路索引"
 let m3uUrl = '';
 let selectedUrl = '';
 let playGen = 0;            // 播放代次：用于丢弃上一轮播放的过期回调
+let playbackKind = null;    // 本次起播实际使用的播放器: hls | flv | native
+// 已探测出的线路真实类型："频道:线路" -> flv/native。
+// 没有它的话，重连时会再走一遍 hls.js，而 nativeFallbackTried 已拦住回退，
+// 直播流截断后就会被误判为线路失效（播一会儿就显示不可用）。
+let resolvedPlayer = new Map();
+let eofCount = 0;           // 直播流连续被源端截断次数
+let eofSince = 0;
+let cycleMaxTime = 0;       // 本轮播放实际推进到的最大时间点，用来区分"短片循环"和"根本没画面"
 let savedVolume = 1;
 let savedMuted = false;
 
@@ -872,12 +880,42 @@ function resetStallState() {
   progressSince = 0;
 }
 
+// 直播流被源端截断后的轻量重连：复用同一个 flv.js 实例，不重新起播代次，
+// 也就不必再经过 hls.js → 内容探测那套会把线路误判失效的流程。
+function reconnectFLV() {
+  if (currentChannelIdx < 0) return;
+  if (!flvPlayer) {
+    playLine(currentChannelIdx, currentLineIdx);
+    return;
+  }
+  // 真正播出过画面（>0.3s）说明这是短片循环型直播，不算故障，一直循环即可。
+  // 只有每次都 0 秒就断的源才计入失败次数。
+  if (cycleMaxTime > 0.3) eofCount = 0;
+  else eofCount++;
+  cycleMaxTime = 0;
+
+  if (eofCount >= 4) {
+    eofCount = 0;
+    onLineFailed(currentChannelIdx, currentLineIdx, playGen);
+    return;
+  }
+  showToast('直播流中断，正在重连…', 1200);
+  try {
+    flvPlayer.unload();
+    flvPlayer.load();
+    flvPlayer.play().catch(() => {});
+  } catch (e) {
+    onLineFailed(currentChannelIdx, currentLineIdx, playGen);
+  }
+}
+
 function initStallWatchdog() {
   const video = document.getElementById('my-video');
 
   const markProgress = () => {
     if (video.currentTime === lastTime) return;
     lastTime = video.currentTime;
+    if (video.currentTime > cycleMaxTime) cycleMaxTime = video.currentTime;
     lastProgressAt = Date.now();
     if (!progressSince) progressSince = Date.now();
     // 稳定播放 20 秒以上，把自愈次数清零
@@ -888,11 +926,21 @@ function initStallWatchdog() {
   video.addEventListener('playing', () => {
     lastProgressAt = Date.now();
     progressSince = 0;
+    // 稳定播了 5 秒以上，说明上一段只是正常结束，重置截断计数
+    if (eofSince && Date.now() - eofSince > 5000) eofCount = 0;
+    eofSince = Date.now();
   });
 
-  // 播放结束（比如循环短片播完）直接重连，避免停在最后一帧
+  // 播放结束：VOD 直接重播；直播流被源端截断（flv.js 的 MediaSource 也会触发 ended）
+  // 则轻量重连同一个 flv.js 实例。绝不能走完整 playLine —— 那会重新进 hls.js，
+  // 而该线路已经记过 nativeFallbackTried，第二次不再回退 FLV，直接判失效。
   video.addEventListener('ended', () => {
-    if (currentChannelIdx >= 0) playLine(currentChannelIdx, currentLineIdx);
+    if (currentChannelIdx < 0) return;
+    if (playbackKind === 'flv' && flvPlayer) {
+      reconnectFLV();
+      return;
+    }
+    playLine(currentChannelIdx, currentLineIdx);
   });
 
   if (stallTimer) clearInterval(stallTimer);
@@ -955,6 +1003,11 @@ function playChannel(ch, chIdx, lineIdx = null) {
   // 每次起播递增代次：上一轮播放残留的超时/回调据此丢弃
   const gen = ++playGen;
   resetStallState();
+  if (chIdx !== currentChannelIdx || lineIdx !== currentLineIdx) {
+    eofCount = 0;
+    eofSince = 0;
+    cycleMaxTime = 0;
+  }
 
   currentChannelIdx = chIdx;
   currentLineIdx = lineIdx;
@@ -975,8 +1028,13 @@ function playChannel(ch, chIdx, lineIdx = null) {
   video.load();
 
   const url = line.url.toLowerCase();
+  const resolved = resolvedPlayer.get(chIdx + ':' + lineIdx);
+  if (resolved === 'flv') {
+    playFLV(video, line.url, chIdx, lineIdx, gen);
+  } else if (resolved === 'native') {
+    playNative(video, line.url, chIdx, lineIdx, gen);
   // 明确的直接视频扩展名 -> 原生播放
-  if (/\.(mp4|webm|ogg|ogv|mkv|mov|avi)(\?|$)/.test(url)) {
+  } else if (/\.(mp4|webm|ogg|ogv|mkv|mov|avi)(\?|$)/.test(url)) {
     playNative(video, line.url, chIdx, lineIdx, gen);
   } else if (url.includes('.flv') || url.includes('/flv') || url.includes('flv?')) {
     playFLV(video, line.url, chIdx, lineIdx, gen);
@@ -1015,13 +1073,16 @@ async function playByContentType(video, url, chIdx, lineIdx, gen) {
 
   if (type.includes('flv') || head.startsWith('FLV')) {
     console.log('检测到 FLV 流，改用 flv.js:', url);
+    resolvedPlayer.set(chIdx + ':' + lineIdx, 'flv');
     playFLV(video, url, chIdx, lineIdx, gen);
     return;
   }
+  resolvedPlayer.set(chIdx + ':' + lineIdx, 'native');
   playNative(video, url, chIdx, lineIdx, gen);
 }
 
 function playHLS(video, url, chIdx, lineIdx, gen) {
+  playbackKind = 'hls';
   if (typeof Hls !== 'undefined' && Hls.isSupported()) {
     hls = new Hls({
       enableWorker: true,
@@ -1048,6 +1109,7 @@ function playHLS(video, url, chIdx, lineIdx, gen) {
     let hasError = false;
     let bufferStalledCount = 0;
     let recoverCount = 0;
+    let recoverWindowStart = Date.now();
 
     playTimeout = setTimeout(() => {
       if (gen !== playGen) return;
@@ -1076,10 +1138,6 @@ function playHLS(video, url, chIdx, lineIdx, gen) {
           onLineFailed(chIdx, lineIdx, gen);
         });
       }, 100);
-    });
-
-    current.on(Hls.Events.FRAG_LOADED, function() {
-      recoverCount = 0;   // 有分片进来就重置自愈次数，长时间播放不会被误判
     });
 
     current.on(Hls.Events.ERROR, function(event, data) {
@@ -1132,7 +1190,12 @@ function playHLS(video, url, chIdx, lineIdx, gen) {
         return;
       }
 
-      // 中途偶发错误允许有限次自愈，超过就换线路，避免无限重试转圈
+      // 中途偶发错误允许有限次自愈，超过就换线路，避免无限重试转圈。
+      // 计数按 30 秒窗口清零；不能每收到一个分片就清零，否则坏源会一直自愈卡住。
+      if (Date.now() - recoverWindowStart > 30000) {
+        recoverWindowStart = Date.now();
+        recoverCount = 0;
+      }
       if (recoverCount < 3) {
         recoverCount++;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
@@ -1165,6 +1228,7 @@ function playHLS(video, url, chIdx, lineIdx, gen) {
 }
 
 function playFLV(video, url, chIdx, lineIdx, gen) {
+  playbackKind = 'flv';
   const fmtChip = document.getElementById('stat-format');
   if (fmtChip) fmtChip.textContent = 'FLV';
   if (typeof flvjs !== 'undefined' && flvjs.isSupported()) {
@@ -1184,8 +1248,17 @@ function playFLV(video, url, chIdx, lineIdx, gen) {
       player.attachMediaElement(video);
       player.load();
 
+      let handled = false;
+      const failOnce = () => {
+        if (handled) return;
+        handled = true;
+        if (playTimeout) clearTimeout(playTimeout);
+        onLineFailed(chIdx, lineIdx, gen);
+      };
+
       let playTimeout = setTimeout(() => {
-        if (gen !== playGen) return;
+        if (gen !== playGen || handled) return;
+        handled = true;
         try { player.destroy(); } catch (e) {}
         if (flvPlayer === player) flvPlayer = null;
         onLineFailed(chIdx, lineIdx, gen);
@@ -1194,15 +1267,18 @@ function playFLV(video, url, chIdx, lineIdx, gen) {
       player.play().then(() => {
         if (playTimeout) clearTimeout(playTimeout);
       }).catch(e => {
-        if (playTimeout) clearTimeout(playTimeout);
-        if (gen !== playGen) return;
-        onLineFailed(chIdx, lineIdx, gen);
+        failOnce();
       });
 
-      player.on(flvjs.Events.ERROR, function() {
-        if (playTimeout) clearTimeout(playTimeout);
+      player.on(flvjs.Events.ERROR, function(type, details) {
         if (gen !== playGen) return;
-        onLineFailed(chIdx, lineIdx, gen);
+        // 直播源正常断开（EOF）是最常见的"播一会儿就停"，按重连处理
+        if ((details === 'SourceEOF' || type === 'MediaDataSourceError') && !handled) {
+          if (playTimeout) clearTimeout(playTimeout);
+          reconnectFLV();
+          return;
+        }
+        failOnce();
       });
     } catch (e) {
       onLineFailed(chIdx, lineIdx, gen);
@@ -1214,6 +1290,7 @@ function playFLV(video, url, chIdx, lineIdx, gen) {
 }
 
 function playNative(video, url, chIdx, lineIdx, gen) {
+  playbackKind = 'native';
   const mediaType = getMediaType(url);
   const canPlay = video.canPlayType(mediaType);
 
@@ -1223,11 +1300,14 @@ function playNative(video, url, chIdx, lineIdx, gen) {
   }
 
   let playTimeout = null;
+  let handled = false;   // video 的 error 与 play() 的 reject 常常同时来，只上报一次
 
   const errorHandler = function() {
     video.removeEventListener('error', errorHandler);
     video.removeEventListener('canplay', canPlayHandler);
     if (playTimeout) clearTimeout(playTimeout);
+    if (handled) return;
+    handled = true;
     if (gen !== playGen) return;
     onLineFailed(chIdx, lineIdx, gen);
   };
@@ -1255,6 +1335,8 @@ function playNative(video, url, chIdx, lineIdx, gen) {
     if (playTimeout) clearTimeout(playTimeout);
     video.removeEventListener('error', errorHandler);
     video.removeEventListener('canplay', canPlayHandler);
+    if (handled) return;
+    handled = true;
     if (gen !== playGen) return;
     onLineFailed(chIdx, lineIdx, gen);
   });
@@ -1337,6 +1419,7 @@ function applyChannels(chs, preserveView = false) {
     currentCategory = '全部';
   }
   failedLines.clear();
+  resolvedPlayer.clear();
 
   if (preserveView && prevChannel) {
     // 后台刷新后按频道名恢复当前播放位置（索引可能因源更新而变化）
@@ -1890,6 +1973,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   document.getElementById('refresh-btn').addEventListener('click', () => {
     failedLines.clear();
+    resolvedPlayer.clear();
     loadM3U({ force: true });
   });
   document.getElementById('probe-btn').addEventListener('click', startProbe);
