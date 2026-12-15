@@ -315,9 +315,9 @@ function logoHTML(track, cls) {
   const imgUrl = track.attributes['tvg-logo'];
   const fb = ` data-fallback="${escapeHtml(logoText)}" data-color="${color}"`;
   if (imgUrl) {
-    return `<div class="${cls}" style="background:#fff"${fb}><img src="${escapeHtml(imgUrl)}" alt="" loading="lazy"></div>`;
+    return `<div class="${cls}" style="background:#fff" aria-hidden="true"${fb}><img src="${escapeHtml(imgUrl)}" alt="" loading="lazy"></div>`;
   }
-  return `<div class="${cls}" style="background:${color}"${fb}>${escapeHtml(logoText)}</div>`;
+  return `<div class="${cls}" style="background:${color}" aria-hidden="true"${fb}>${escapeHtml(logoText)}</div>`;
 }
 
 // 台标加载失败：捕获阶段统一处理（img 的 error 事件不冒泡）
@@ -513,8 +513,8 @@ function createChannelItem(ch, originalIndex, displayIndex) {
       <div class="ch-sub">${escapeHtml(primaryGroup(ch))} · ${fmt}${lineCount}</div>
     </div>
     <div class="ch-state">
-      <button class="ch-star ${fav ? 'on' : ''}" title="${fav ? '取消收藏' : '收藏'}">
-        <svg viewBox="0 0 24 24"><path d="M12 17.3l-6.16 3.7 1.64-7.03L2 9.24l7.19-.61L12 2l2.81 6.63 7.19.61-5.48 4.73 1.64 7.03z"/></svg>
+      <button class="ch-star ${fav ? 'on' : ''}" title="${fav ? '取消收藏' : '收藏'}" aria-label="${fav ? '取消收藏' : '收藏'}">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 17.3l-6.16 3.7 1.64-7.03L2 9.24l7.19-.61L12 2l2.81 6.63 7.19.61-5.48 4.73 1.64 7.03z"/></svg>
       </button>
       ${stateHtml}
     </div>`;
@@ -1839,6 +1839,8 @@ function initOSD() {
     const pct = (video.muted ? 0 : video.volume) * 100;
     document.getElementById('osd-vol-fill').style.width = pct + '%';
     document.getElementById('osd-vol-thumb').style.left = pct + '%';
+    const slider = document.getElementById('osd-vol');
+    if (slider) slider.setAttribute('aria-valuenow', String(Math.round(pct)));
   }
   let volPersistTimer = null;
   video.addEventListener('volumechange', () => {
