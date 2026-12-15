@@ -35,13 +35,24 @@
 
   #app { height: 100vh; display: flex; flex-direction: column; }
 
-  /* ====== 顶栏 ====== */
+  /* ====== 顶栏（自绘标题栏，与系统窗口按钮融合） ====== */
   .topbar {
     height: 44px; flex: none;
     display: flex; align-items: center; gap: 12px;
     padding: 0 14px;
     border-bottom: 1px solid var(--line);
     background: var(--panel);
+    /* 整条顶栏可拖拽移动窗口 */
+    -webkit-app-region: drag;
+    /* 右侧预留系统窗口按钮区（最小化/最大化/关闭，Windows 下约 138px） */
+    padding-right: 150px;
+  }
+  /* 顶栏内所有可交互元素必须退出拖拽区，否则点击失效 */
+  .topbar .icon-btn,
+  .topbar .source-pill,
+  .topbar button,
+  .topbar input {
+    -webkit-app-region: no-drag;
   }
   .logo {
     display: flex; align-items: center; gap: 8px;

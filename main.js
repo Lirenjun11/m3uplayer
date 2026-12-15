@@ -18,7 +18,16 @@ function createWindow() {
     minWidth: 640,
     minHeight: 480,
     show: !HEADLESS,
-    // frame: false, // 隐藏标题栏 - 恢复默认
+    // 自绘标题栏：隐藏系统标题栏，把窗口按钮叠进顶栏，避免 Windows 默认白边框割裂暗色 UI。
+    // titleBarOverlay 让系统按钮可点击且保留贴边/最大化等原生行为。
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#13151a',
+      symbolColor: '#99a1af',
+      height: 44          // 与 index.html 的 .topbar 高度一致
+    },
+    backgroundColor: '#0a0b0e',   // 抑制启动白屏闪烁
+    icon: path.join(__dirname, 'build', 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: true,
